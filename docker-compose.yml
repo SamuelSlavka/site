@@ -1,4 +1,11 @@
-version: "3"
+# Production stack. Deployed by .github/workflows/blank.yml (this repo) and by the site-backend workflow,
+# which only (re)creates the backend service.
+
+x-logging: &logging # Docker's default json-file driver never rotates; unbounded logs can fill the disk
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 volumes:
   postgres-kc-db:
@@ -11,48 +18,101 @@ services:
     image: nginx:mainline-alpine
     container_name: nginx
     restart: unless-stopped
+    logging: *logging
     mem_limit: 50m
     mem_reservation: 30m
     ports:
       - 80:80
       - 443:443
     volumes:
-      - ./:/etc/nginx/conf.d
-      - ./includes:/etc/nginx/includes/
-      - /etc/letsencrypt/live/samsla.org/fullchain.pem:/etc/letsencrypt/live/samsla.org/fullchain.pem
-      - /etc/letsencrypt/live/samsla.org/privkey.pem:/etc/letsencrypt/live/samsla.org/privkey.pem
-      - /etc/letsencrypt/live/api.samsla.org/fullchain.pem:/etc/letsencrypt/live/api.samsla.org/fullchain.pem
-      - /etc/letsencrypt/live/api.samsla.org/privkey.pem:/etc/letsencrypt/live/api.samsla.org/privkey.pem
-      - /etc/letsencrypt/live/keycloak.samsla.org/fullchain.pem:/etc/letsencrypt/live/keycloak.samsla.org/fullchain.pem
-      - /etc/letsencrypt/live/keycloak.samsla.org/privkey.pem:/etc/letsencrypt/live/keycloak.samsla.org/privkey.pem
-      - /site-frontend/build:/usr/share/site-frontend
+      # directory, not the single file: git pull replaces files (new inode), which a file bind mount would miss
+      - ./:/etc/nginx/conf.d:ro
+      - ./includes:/etc/nginx/includes/:ro
+      - /etc/letsencrypt/live/samsla.org/fullchain.pem:/etc/letsencrypt/live/samsla.org/fullchain.pem:ro
+      - /etc/letsencrypt/live/samsla.org/privkey.pem:/etc/letsencrypt/live/samsla.org/privkey.pem:ro
+      - /etc/letsencrypt/live/api.samsla.org/fullchain.pem:/etc/letsencrypt/live/api.samsla.org/fullchain.pem:ro
+      - /etc/letsencrypt/live/api.samsla.org/privkey.pem:/etc/letsencrypt/live/api.samsla.org/privkey.pem:ro
+      - /etc/letsencrypt/live/keycloak.samsla.org/fullchain.pem:/etc/letsencrypt/live/keycloak.samsla.org/fullchain.pem:ro
+      - /etc/letsencrypt/live/keycloak.samsla.org/privkey.pem:/etc/letsencrypt/live/keycloak.samsla.org/privkey.pem:ro
+      # the whole directory, not one release: the frontend deploy switches the "current" symlink atomically,
+      # and a bind-mounted directory that gets replaced would keep serving the old one until nginx restarts
+      - /site-frontend:/usr/share/site-frontend:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  backend:
+    image: samsla/site-backend:${BACKEND_TAG:-latest}
+    restart: unless-stopped
+    logging: *logging
+    mem_limit: ${BACKEND_MEM_LIMIT:-768m}
+    # written by the site-backend deploy workflow; optional so the rest of the stack can start without it
+    env_file:
+      - path: .env-backend
+        required: false
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://be-postgres:5432/site
+      # heap follows mem_limit instead of the host's RAM
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError
+    depends_on:
+      be-postgres:
+        condition: service_healthy
+    stop_grace_period: 30s # Spring Boot shuts down gracefully, finishing in-flight requests
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/actuator/health | grep -q UP || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 120s
 
   be-postgres:
     image: postgres:17
     restart: unless-stopped
+    logging: *logging
     volumes:
       - postgres-be-db:/var/lib/postgresql/data
     ports:
-      - 5435:5432
+      # loopback only, for SSH tunnels / backups from the host. Docker's published ports bypass ufw/firewalld,
+      # so "5435:5432" would expose the database to the internet.
+      - 127.0.0.1:5435:5432
     environment:
       POSTGRES_DB: site
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: ${DB_PASS}
+    stop_grace_period: 1m # the default 10s can SIGKILL postgres mid-shutdown
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d site"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   kc-postgres:
     image: postgres:17
     restart: unless-stopped
+    logging: *logging
     volumes:
       - postgres-kc-db:/var/lib/postgresql/data
     environment:
       POSTGRES_DB: keycloak
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: ${DB_PASS}
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d keycloak"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   keycloak:
     image: quay.io/keycloak/keycloak:25.0
     container_name: keycloak
     restart: unless-stopped
+    logging: *logging
+    mem_limit: ${KEYCLOAK_MEM_LIMIT:-1536m} # Keycloak sizes its heap at 70% of this
     environment:
       KEYCLOAK_ADMIN_USER: admin
       KEYCLOAK_ADMIN: admin
@@ -66,9 +126,23 @@ services:
       KC_HTTP_ENABLED: "true"
       KC_HOSTNAME_STRICT: "false"
       KC_THEME: site
+      KC_HEALTH_ENABLED: "true" # /health/ready on the management port 9000 (not proxied by nginx)
     volumes:
       - ./themes:/opt/keycloak/themes:Z
     depends_on:
-      - kc-postgres
+      kc-postgres:
+        condition: service_healthy
+    healthcheck:
+      # the image has no curl/wget, so speak HTTP over bash's /dev/tcp
+      test:
+        - CMD
+        - bash
+        - -c
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '"UP"' <&3
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 120s
     command:
       - start

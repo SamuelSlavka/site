@@ -5,4 +5,4 @@ data
 mc-backups
 site-realm.json
 mc-data
-.idea
+.idea.env-backend

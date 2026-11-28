@@ -1,4 +1,4 @@
-name: Server Build & Push
+name: Deploy stack
 
 on:
   push:
@@ -6,34 +6,53 @@ on:
       - main
   workflow_dispatch:
 
+concurrency: # never run two deploys against the server at once
+  group: deploy-site
+  cancel-in-progress: false
+
 jobs:
-  build_and_push:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the repo
-        uses: actions/checkout@v2
-      - name: Create env file
-        run: |
-          touch .env
-          echo "${{ secrets.SERVER_ENV_PROD }}" > .env
-      - name: Build image
-        run: docker compose -f docker-compose.yml build
+      - uses: actions/checkout@v4
 
-      - name: Deploy Stack
-        uses: appleboy/ssh-action@master
+      - name: Validate compose file
+        run: |
+          printf 'DB_PASS=x\nKC_PASS=x\n' > .env
+          docker compose config -q
+
+      - name: Deploy stack
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.KEY }}
-          path: site
+          command_timeout: 15m
           script: |
-            git clone https://github.com/SamuelSlavka/site.git 2> /dev/null
+            set -euo pipefail
+            [ -d site ] || git clone https://github.com/SamuelSlavka/site.git
             cd site
-            git pull
-            touch .env
+            git pull --ff-only
+            umask 077
             echo "${{ secrets.SERVER_ENV_PROD }}" > .env
-            docker-compose pull
-            docker-compose up -d
-            docker-compose restart
-            
 
+            # nginx serves /site-frontend/current; before the first site-frontend deploy creates it, point it
+            # at the old build directory
+            [ -e /site-frontend/current ] || ln -sfn build /site-frontend/current
+
+            services="nginx be-postgres kc-postgres keycloak"
+            if [ -f .env-backend ]; then
+              # one-time migration: the backend used to run outside compose as "site-backend" on the host network
+              docker rm -f site-backend 2>/dev/null || true
+              services="$services backend"
+            fi
+
+            docker compose pull --quiet $services
+            # --wait fails the deploy if a service doesn't become healthy
+            docker compose up -d --remove-orphans --wait --wait-timeout 300 $services
+
+            # config is bind-mounted, so changes only need a reload; nginx -t keeps a broken config from being applied
+            docker compose exec -T nginx nginx -t
+            docker compose exec -T nginx nginx -s reload
+
+            docker image prune -f
