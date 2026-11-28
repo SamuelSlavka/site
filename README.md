@@ -1,27 +1,68 @@
 # site
 
-Repo contains infrastructure, keycloak and db form other site repositories.
+Infrastructure for [samsla.org](https://samsla.org): nginx reverse proxy, Keycloak, and the Postgres databases. It is also the entry point for local development of [site-backend](https://github.com/SamuelSlavka/site-backend) and [site-frontend](https://github.com/SamuelSlavka/site-frontend).
 
-For setup raname `.env.dist` to just `.env`. It will work with default values in dev dicker compose if other projects are also default.
+| Path | Purpose |
+| --- | --- |
+| `docker-compose.yml` | Production stack: nginx, Keycloak, backend and Keycloak Postgres |
+| `docker-compose-dev.yml` | Local stack: Postgres (port 5435), Keycloak (8080), pgAdmin (5050) |
+| `dev.sh` | Starts the local stack, backend and frontend with one command |
+| `nginx.conf`, `includes/` | Virtual hosts for `samsla.org`, `api.samsla.org`, `keycloak.samsla.org` |
+| `themes/site` | Keycloak login theme |
+| `dev-realm-export.json` | `site` realm for local Keycloak, including a `dev` user |
 
-To start using keycloak. After running docker open `http://localhost:8080` then in master dropdown, click add realm. Then import `dev-realm-export.json`. Then create a new user under the new site realm. And set their passwd and roles to at least USER role.
+## Local development
 
-### Running app
+Clone the three repos side by side:
 
-This module has only images so no need to build to run the main proxy use following:
+    workspace/
+    ├── site/
+    ├── site-backend/
+    └── site-frontend/
 
-    $ docker-compose up
+Requirements: Docker, JDK 25, Node.js with npm.
 
-To run dev enviroment:
+    $ ./dev.sh          # start everything; Ctrl+C stops backend + frontend
+    $ ./dev.sh stop     # stop the containers as well
+    $ ./dev.sh logs     # follow container logs
 
-    $ docker-compose -f docker-compose-dev.yml up
+On first run, missing `.env` files are created from `.env.dist` and frontend dependencies are installed. Other repo locations can be set with `BACKEND_DIR` and `FRONTEND_DIR`.
 
-### Certs setup
+| Service | URL | Login |
+| --- | --- | --- |
+| Frontend | http://localhost:4200 | `dev` / `dev` (USER + ADMIN) |
+| Backend | http://localhost:8090 | – |
+| Keycloak admin | http://localhost:8080 | `admin` / `KC_PASS` from `.env` |
+| pgAdmin | http://localhost:5050 | `admin@admin.com` / `admin` |
 
-- for each domain on server machine (api.samsla.org, samsla.org, keycloak.samsla.org)
+The frontend dev server proxies `/api` to the backend, so the browser talks to a single origin and CORS does not apply locally. In production the frontend calls `api.samsla.org` directly and the backend's CORS config applies.
 
-        $ certbot certonly --standalone -d keycloak.samsla.org 
-        $ certbot certonly --standalone -d api.samsla.org 
-        $ certbot certonly --standalone -d samsla.org -d www.samsla.org 
+Keycloak imports `dev-realm-export.json` the first time it starts. An existing `site` realm is not changed. To start over with a fresh realm (this deletes all local Keycloak data):
 
-- docker binds directly files folder withs myslinks wont work
+    $ docker compose -f docker-compose-dev.yml down
+    $ docker volume rm site_postgres-kc-db
+
+To run only the containers, without the apps:
+
+    $ docker compose -f docker-compose-dev.yml up -d
+
+### Environment
+
+`.env` (from `.env.dist`):
+
+| Variable | Used for |
+| --- | --- |
+| `DB_PASS` | Password of both Postgres instances (user `admin`). Must match `POSTGRES_PASSWORD` in the backend `.env` |
+| `KC_PASS` | Keycloak `admin` password |
+
+## Production
+
+Pushing to `main` runs the GitHub Actions workflow, which pulls this repo on the server, writes `.env` from the `SERVER_ENV_PROD` secret, and restarts the stack with `docker-compose up -d`. The backend and frontend deploy from their own repos.
+
+nginx expects Let's Encrypt certificates on the host. Create them once per domain:
+
+    $ certbot certonly --standalone -d keycloak.samsla.org
+    $ certbot certonly --standalone -d api.samsla.org
+    $ certbot certonly --standalone -d samsla.org -d www.samsla.org
+
+The certificate files are bind-mounted individually, because symlinked directories do not work as Docker bind mounts.

@@ -20,6 +20,11 @@ services:
       POSTGRES_DB: site
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: ${DB_PASS}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d site"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   kc-postgres:
     image: postgres:17
@@ -52,10 +57,13 @@ services:
       KC_THEME: site
     volumes:
       - ./themes:/opt/keycloak/themes:Z
+      # imported on first start only; an existing "site" realm is left untouched
+      - ./dev-realm-export.json:/opt/keycloak/data/import/site-realm.json:ro,Z
     depends_on:
       - kc-postgres
     command:
       - start-dev
+      - --import-realm
 
   pgadmin:
     image: dpage/pgadmin4:latest
